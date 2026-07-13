@@ -1,0 +1,283 @@
+import yfinance as yf
+import re
+from ticker_map import ISIN_TO_TICKER
+import pandas as pd
+
+
+def clean_name(name):
+    """Nettoie le nom Trade Republic pour la recherche Yahoo."""
+    name = re.sub(r"\(.*?\)", "", name)
+    noise_words = ["USD", "EUR", "GBP", "Acc", "Dist", "Core"]
+    for word in noise_words:
+        name = name.replace(word, "")
+    return name.strip()
+
+
+def resolve_tickers(holdings):
+    """Convertit les ISINs en tickers Yahoo Finance.
+
+    Stratégie en 3 étapes :
+    1. Chercher dans la map ISIN_TO_TICKER (fiable)
+    2. Chercher par ISIN sur Yahoo Finance
+    3. Chercher par nom nettoyé sur Yahoo Finance
+    """
+    tickers = []
+
+    for _, row in holdings.iterrows():
+        isin = row["isin"]
+        name = row["name"]
+        ticker = None
+        source = ""
+
+        # Essai 1 : map locale
+        if isin in ISIN_TO_TICKER:
+            ticker = ISIN_TO_TICKER[isin]
+            source = "map"
+
+        # Essai 2 : recherche Yahoo par ISIN
+        if ticker is None:
+            try:
+                results = yf.Search(isin)
+                if results.quotes:
+                    ticker = results.quotes[0]["symbol"]
+                    source = "yahoo/isin"
+            except Exception:
+                pass
+
+        # Essai 3 : recherche Yahoo par nom nettoyé
+        if ticker is None:
+            try:
+                results = yf.Search(clean_name(name))
+                if results.quotes:
+                    ticker = results.quotes[0]["symbol"]
+                    source = "yahoo/name"
+            except Exception:
+                pass
+
+        if ticker:
+            print(f"  ✓ {name} → {ticker} ({source})")
+        else:
+            print(f"  ✗ {name} ({isin}) → pas trouvé")
+
+        tickers.append(ticker)
+
+    holdings = holdings.copy()
+    holdings["ticker"] = tickers
+    return holdings
+
+
+def _price_of(ticker):
+    """Prix de clôture le plus récent + devise, ou (None, None) si indisponible."""
+    try:
+        info = yf.Ticker(ticker)
+        data = info.history(period="5d")
+        if not data.empty:
+            return float(data["Close"].iloc[-1]), info.fast_info.get("currency", "EUR")
+    except Exception:
+        pass
+    return None, None
+
+
+def _search_ticker(isin):
+    """Cherche un ticker Yahoo à partir d'un ISIN."""
+    try:
+        results = yf.Search(isin)
+        if results.quotes:
+            return results.quotes[0]["symbol"]
+    except Exception:
+        pass
+    return None
+
+
+def fetch_prices(holdings):
+    """Télécharge le prix actuel de chaque actif via Yahoo Finance.
+
+    Si le ticker connu ne renvoie aucun prix (map obsolète, ETF radié…),
+    tente un repli via recherche par ISIN et corrige le ticker en place.
+
+    Retourne holdings avec les colonnes ajoutées :
+    - current_price : prix actuel en devise locale
+    - currency : devise du prix (USD, EUR, GBP, ...)
+    (la colonne ticker est mise à jour si un repli a réussi.)
+    """
+    tickers = list(holdings["ticker"])
+    prices = []
+    currencies = []
+
+    for i, (_, row) in enumerate(holdings.iterrows()):
+        ticker = tickers[i]
+        name = row["name"]
+        isin = row["isin"] if "isin" in holdings.columns else None
+
+        if ticker is None:
+            prices.append(None)
+            currencies.append(None)
+            continue
+
+        price, currency = _price_of(ticker)
+
+        # Repli : le ticker connu ne donne rien → re-chercher via l'ISIN
+        if price is None and isin:
+            alt = _search_ticker(isin)
+            if alt and alt != ticker:
+                alt_price, alt_ccy = _price_of(alt)
+                if alt_price is not None:
+                    print(f"  ↻ {name} : {ticker} sans prix → repli sur {alt}")
+                    ticker, price, currency = alt, alt_price, alt_ccy
+                    tickers[i] = alt
+
+        if price is not None:
+            print(f"  ✓ {name} ({ticker}) : {price:.2f} {currency}")
+        else:
+            print(f"  ✗ {name} ({ticker}) : pas de données")
+
+        prices.append(price)
+        currencies.append(currency)
+
+    holdings = holdings.copy()
+    holdings["ticker"] = tickers
+    holdings["current_price"] = prices
+    holdings["currency"] = currencies
+    return holdings
+
+
+def convert_to_eur(holdings):
+    """Convertit tous les prix en EUR.
+
+    Pour les actifs cotés en USD, GBP, etc., télécharge le taux de change
+    et calcule la valeur en EUR.
+    """
+    # Trouver les devises non-EUR à convertir
+    foreign = holdings["currency"].dropna().unique()
+    foreign = [c for c in foreign if c != "EUR"]
+
+    # Télécharger les taux de change
+    fx_rates = {"EUR": 1.0}
+    for ccy in foreign:
+        try:
+            data = yf.download(f"{ccy}EUR=X", period="1d", progress=False)
+            if not data.empty:
+                close = data["Close"]
+                if isinstance(close, pd.DataFrame):
+                    close = close.iloc[:, 0]
+                rate = float(close.iloc[-1])
+                fx_rates[ccy] = rate
+                print(f"  ✓ 1 {ccy} = {rate:.4f} EUR")
+        except Exception as e:
+            print(f"  ✗ {ccy}→EUR : erreur - {e}")
+            fx_rates[ccy] = 1.0  # fallback : pas de conversion
+
+    # Appliquer la conversion
+    holdings = holdings.copy()
+    holdings["price_eur"] = holdings.apply(
+        lambda row: row["current_price"] * fx_rates.get(row["currency"], 1.0)
+        if row["current_price"] is not None else None,
+        axis=1,
+    )
+    holdings["value_eur"] = holdings["price_eur"] * holdings["shares"]
+    return holdings
+
+def fetch_history(tickers, start_date):
+    """Télécharge l'historique des prix pour une liste de tickers.
+    
+    Retourne un DataFrame : index = date, colonnes = tickers, valeurs = prix de clôture.
+    """
+    prices = {}
+
+    for ticker in tickers:
+        if ticker is None:
+            continue
+        try:
+            data = yf.download(ticker, start=start_date, progress=False, auto_adjust=True)
+            if data.empty:
+                print(f"  ✗ {ticker} : pas de données")
+                continue
+            close = data["Close"]
+            if isinstance(close, pd.DataFrame):
+                close = close.iloc[:, 0]
+            prices[ticker] = close
+            print(f"  ✓ {ticker} : {len(close)} jours")
+        except Exception as e:
+            print(f"  ✗ {ticker} : {e}")
+
+    if not prices:
+        return pd.DataFrame()
+
+    df = pd.DataFrame(prices)
+    if df.index.tz is not None:
+        df.index = df.index.tz_localize(None)
+    return df.ffill()
+
+def convert_history_to_eur(prices, tickers_currencies, start_date):
+    """Convertit les prix historiques en EUR."""
+    if prices.empty:
+        return prices
+
+    foreign = set(tickers_currencies.values()) - {"EUR"}
+    if not foreign:
+        return prices
+
+    fx = {}
+    for ccy in foreign:
+        try:
+            data = yf.download(f"{ccy}EUR=X", start=start_date, progress=False, auto_adjust=True)
+            if not data.empty:
+                close = data["Close"]
+                if isinstance(close, pd.DataFrame):
+                    close = close.iloc[:, 0]
+                fx[ccy] = close
+                print(f"  ✓ {ccy}→EUR : {len(close)} jours")
+        except Exception as e:
+            print(f"  ✗ {ccy}→EUR : {e}")
+
+    if not fx:
+        return prices
+
+    fx_df = pd.DataFrame(fx)
+    if fx_df.index.tz is not None:
+        fx_df.index = fx_df.index.tz_localize(None)
+    fx_df = fx_df.reindex(prices.index, method="ffill").bfill()
+
+    result = prices.copy()
+    for ticker, ccy in tickers_currencies.items():
+        if ccy != "EUR" and ticker in result.columns and ccy in fx_df.columns:
+            result[ticker] = result[ticker] * fx_df[ccy]
+
+    return result
+
+
+def get_currencies(holdings):
+    """Retourne un dict ticker → devise pour chaque position."""
+    currencies = {}
+    for _, row in holdings.iterrows():
+        if row["ticker"] and row["currency"]:
+            currencies[row["ticker"]] = row["currency"]
+    return currencies
+
+
+if __name__ == "__main__":
+    from parser import load_csv
+    from portfolio import compute_holdings
+
+    df = load_csv("transactions_export.csv")
+    holdings = compute_holdings(df)
+
+    print(f"→ Résolution des tickers ({len(holdings)} positions)...\n")
+    holdings = resolve_tickers(holdings)
+
+    print(f"\n→ Téléchargement des prix...\n")
+    holdings = fetch_prices(holdings)
+
+    print(f"\n→ Conversion en EUR...\n")
+    holdings = convert_to_eur(holdings)
+
+    print(f"\n✓ Portefeuille :")
+    cols = ["name", "ticker", "shares", "total_cost", "value_eur"]
+    print(holdings[cols].to_string(index=False))
+
+    total_cost = holdings["total_cost"].sum()
+    total_value = holdings["value_eur"].sum()
+    pnl = total_value - total_cost
+    print(f"\n  Investi  : {total_cost:,.2f} €")
+    print(f"  Valeur   : {total_value:,.2f} €")
+    print(f"  P&L      : {pnl:+,.2f} € ({pnl/total_cost:+.1%})")
