@@ -38,6 +38,7 @@ from market import (
     fetch_history,
     convert_history_to_eur,
     get_currencies,
+    flag_price_mismatches,
 )
 
 st.set_page_config(page_title="tr-portfolio", layout="wide", page_icon="📈")
@@ -118,11 +119,6 @@ def load_all(csv_bytes):
     )
     holdings = convert_to_eur(holdings)
 
-    holdings["pnl_eur"] = holdings["value_eur"] - holdings["total_cost"]
-    holdings["pnl_pct"] = holdings["pnl_eur"] / holdings["total_cost"] * 100
-    total_val = holdings["value_eur"].sum()
-    holdings["weight"] = holdings["value_eur"] / total_val * 100 if total_val else np.nan
-
     # Prix historiques (univers complet + benchmark) + conversion EUR
     start = df["datetime"].min().strftime("%Y-%m-%d")
     tickers = sorted(set(universe["ticker"].dropna())) + [BENCHMARK_TICKER]
@@ -131,6 +127,22 @@ def load_all(csv_bytes):
     ticker_currencies = get_currencies(universe)
     ticker_currencies[BENCHMARK_TICKER] = "EUR"
     prices_eur = convert_history_to_eur(prices, ticker_currencies, start)
+
+    # Filet de sécurité : si le prix Yahoo d'une position ne colle pas aux prix
+    # réellement payés (résolution ISIN/nom tombée sur un autre titre), on écarte
+    # ce ticker plutôt que d'afficher une valeur et des métriques fausses.
+    price_flags = flag_price_mismatches(df, universe, prices_eur)
+    suspicious = sorted(tk for tk, (_, _, ok) in price_flags.items() if not ok)
+    if suspicious:
+        prices_eur = prices_eur.drop(columns=[t for t in suspicious if t in prices_eur.columns])
+        holdings.loc[holdings["ticker"].isin(suspicious),
+                     ["current_price", "price_eur", "value_eur"]] = np.nan
+
+    holdings["pnl_eur"] = holdings["value_eur"] - holdings["total_cost"]
+    holdings["pnl_pct"] = holdings["pnl_eur"] / holdings["total_cost"] * 100
+    holdings["pnl_pct"] = holdings["pnl_pct"].replace([np.inf, -np.inf], np.nan)
+    total_val = holdings["value_eur"].sum()
+    holdings["weight"] = holdings["value_eur"] / total_val * 100 if total_val else np.nan
 
     # `universe` (et non `holdings`) pour que les ventes soient retranchées.
     port_value, returns, asset_values = compute_daily_value(df, universe, prices_eur)
@@ -173,6 +185,7 @@ def load_all(csv_bytes):
         "cashflow": cashflow, "total_return": total_return, "networth": networth,
         "ret_summary": ret_summary, "bench_value": bench_value,
         "asset_risk": asset_risk, "cash": cash, "net_worth": net_worth,
+        "suspicious": set(suspicious),
     }
 
 
@@ -225,6 +238,7 @@ bench_value = data["bench_value"]
 asset_risk = data["asset_risk"]
 cash = data["cash"]
 net_worth = data["net_worth"]
+suspicious = data["suspicious"]
 
 priced = holdings["value_eur"].notna()
 total_value = holdings.loc[priced, "value_eur"].sum()
@@ -232,6 +246,7 @@ total_cost = holdings.loc[priced, "total_cost"].sum()
 total_pnl = total_value - total_cost
 total_dividends = history["dividends"].sum()
 total_interests = history["interests"].sum()
+total_saveback = history["saveback"].sum()
 total_fees = history["fees"].sum()
 total_taxes = history["taxes"].sum()
 
@@ -241,12 +256,12 @@ unpriced = holdings[holdings["ticker"].notna() & holdings["value_eur"].isna()]
 
 # ─── Sidebar (métriques + méta) ──────────────────────────────────
 with st.sidebar:
-    st.metric("Net worth", f"{net_worth:,.0f} €")
+    st.metric("Net worth", f"{net_worth:,.2f} €")
     s1, s2 = st.columns(2)
-    s1.metric("Investments", f"{total_value:,.0f} €")
-    s2.metric("Cash", f"{cash:,.0f} €")
+    s1.metric("Investments", f"{total_value:,.2f} €")
+    s2.metric("Cash", f"{cash:,.2f} €")
     if ret_summary.get("mwr_total") is not None:
-        st.metric("MWR (Trade Republic)", f"{ret_summary['mwr_total']:+.1%}")
+        st.metric("MWR (Trade Republic)", f"{ret_summary['mwr_total']:+.2%}")
     st.divider()
     rng = f"{df['datetime'].min().date()} → {df['datetime'].max().date()}"
     st.caption(f"Source: {source_name}")
@@ -262,7 +277,10 @@ with st.sidebar:
             for _, r in unresolved.iterrows():
                 st.caption(f"✗ {r['name']} ({r['isin']}) — ISIN not resolved")
             for _, r in unpriced.iterrows():
-                st.caption(f"✗ {r['name']} ({r['ticker']}) — price unavailable")
+                if r["ticker"] in suspicious:
+                    st.caption(f"✗ {r['name']} ({r['ticker']}) — price doesn't match your trades (likely wrong ticker), excluded")
+                else:
+                    st.caption(f"✗ {r['name']} ({r['ticker']}) — price unavailable")
             st.caption("Add the ISIN in `ticker_map.py` to fix it.")
 
 
@@ -273,18 +291,18 @@ tab1, tab2, tab3, tab4 = st.tabs(["Overview", "Positions", "Cash flow", "Analysi
 with tab1:
     if total_return:
         c1, c2, c3 = st.columns(3)
-        c1.metric("Net worth", f"{net_worth:,.0f} €")
-        c2.metric("Investments", f"{total_value:,.0f} €")
-        c3.metric("Cash", f"{cash:,.0f} €")
+        c1.metric("Net worth", f"{net_worth:,.2f} €")
+        c2.metric("Investments", f"{total_value:,.2f} €")
+        c3.metric("Cash", f"{cash:,.2f} €")
 
         c4, c5, c6 = st.columns(3)
-        c4.metric("Net invested", f"{total_return['net_invested']:,.0f} €")
+        c4.metric("Net invested", f"{total_return['net_invested']:,.2f} €")
         mwr = ret_summary.get("mwr_total")
         twr = ret_summary.get("twr_total")
         c5.metric("MWR (Trade Republic)",
-                  f"{mwr:+.1%}" if mwr is not None else "—",
-                  delta=f"{total_return['capital_gain']:+,.0f} €", delta_color="off")
-        c6.metric("TWR (market)", f"{twr:+.1%}" if twr is not None else "—")
+                  f"{mwr:+.2%}" if mwr is not None else "—",
+                  delta=f"{total_return['capital_gain']:+,.2f} €", delta_color="off")
+        c6.metric("TWR (market)", f"{twr:+.2%}" if twr is not None else "—")
 
     if networth is not None and not networth.empty:
         st.subheader("Portfolio value vs invested capital")
@@ -321,10 +339,10 @@ with tab1:
         # Lignes réelles par-dessus les bandes
         fig_nw.add_trace(go.Scatter(x=x, y=invested, name="Net invested",
                                     line=dict(width=1.5, color=theme.NEUTRAL),
-                                    hovertemplate="%{y:,.0f} €<extra>Net invested</extra>"))
+                                    hovertemplate="%{y:,.2f} €<extra>Net invested</extra>"))
         fig_nw.add_trace(go.Scatter(x=x, y=value, name="Value",
                                     line=dict(width=2.5, color=theme.ACCENT),
-                                    hovertemplate="%{y:,.0f} €<extra>Value</extra>"))
+                                    hovertemplate="%{y:,.2f} €<extra>Value</extra>"))
         fig_nw.update_layout(xaxis_title="", yaxis_title="€", height=320,
                              hovermode="x unified")
         st.plotly_chart(fig_nw, use_container_width=True)
@@ -369,10 +387,10 @@ with tab2:
 
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("Positions", len(holdings))
-        c2.metric("Best", best["name"][:20], delta=f"{best['pnl_pct']:+.1f}%")
-        c3.metric("Worst", worst["name"][:20], delta=f"{worst['pnl_pct']:+.1f}%")
+        c2.metric("Best", best["name"][:20], delta=f"{best['pnl_pct']:+.2f}%")
+        c3.metric("Worst", worst["name"][:20], delta=f"{worst['pnl_pct']:+.2f}%")
         c4.metric("Largest position", largest["name"][:20],
-                  delta=f"{largest['weight']:.1f}%", delta_color="off")
+                  delta=f"{largest['weight']:.2f}%", delta_color="off")
         st.divider()
 
     display = holdings[
@@ -388,11 +406,11 @@ with tab2:
             "ticker": "Ticker",
             "shares": st.column_config.NumberColumn("Shares", format="%.4f"),
             "avg_cost": st.column_config.NumberColumn("Avg cost", format="%.2f €"),
-            "value_eur": st.column_config.NumberColumn("Value", format="%.0f €"),
-            "pnl_eur": st.column_config.NumberColumn("P&L", format="%+.0f €"),
-            "pnl_pct": st.column_config.NumberColumn("P&L %", format="%+.1f%%"),
+            "value_eur": st.column_config.NumberColumn("Value", format="%.2f €"),
+            "pnl_eur": st.column_config.NumberColumn("P&L", format="%+.2f €"),
+            "pnl_pct": st.column_config.NumberColumn("P&L %", format="%+.2f%%"),
             "weight": st.column_config.ProgressColumn(
-                "Weight", format="%.1f%%", min_value=0,
+                "Weight", format="%.2f%%", min_value=0,
                 max_value=float(wmax) if pd.notna(wmax) else 100.0),
         },
     )
@@ -431,28 +449,35 @@ with tab3:
     fig_inv.update_layout(xaxis_title="", yaxis_title="€", height=320)
     st.plotly_chart(fig_inv, use_container_width=True)
 
-    st.subheader("Dividends & interest")
+    st.subheader("Dividends, interest & Saveback")
+    if total_saveback > 0:
+        st.caption(f"Saveback rewards: **{total_saveback:,.2f} €** — card cashback "
+                   "credited to your cash, then auto-invested (already in net worth).")
     fig_income = go.Figure()
     fig_income.add_trace(go.Bar(x=history["date"], y=history["dividends"],
                                 name="Dividends", marker_color=theme.PROFIT))
     fig_income.add_trace(go.Bar(x=history["date"], y=history["interests"],
                                 name="Interest", marker_color=theme.BENCHMARK))
+    fig_income.add_trace(go.Bar(x=history["date"], y=history["saveback"],
+                                name="Saveback", marker_color="#2dd4bf"))
     fig_income.update_layout(barmode="stack", xaxis_title="", yaxis_title="€", height=320)
     st.plotly_chart(fig_income, use_container_width=True)
 
     st.divider()
     st.subheader("Cumulative totals")
-    # Un onglet par courbe cumulée : investi, dividendes, intérêts, et le
-    # « revenu total » = revenu passif cumulé (dividendes + intérêts).
+    # Un onglet par courbe cumulée : investi, dividendes, intérêts, saveback, et
+    # le « revenu total » = revenu cumulé (dividendes + intérêts + saveback).
     # Plus clair qu'un slider : tous les choix sont visibles d'emblée.
     cum_invested = history["cum_invested"]
     cum_div = history["dividends"].cumsum()
     cum_int = history["interests"].cumsum()
-    cum_cash = cum_div + cum_int
+    cum_saveback = history["saveback"].cumsum()
+    cum_cash = cum_div + cum_int + cum_saveback
     income_views = [
         ("Invested", cum_invested, theme.ACCENT, "rgba(59,130,246,0.15)"),
         ("Dividends", cum_div, theme.PROFIT, "rgba(34,197,94,0.15)"),
         ("Interest", cum_int, theme.BENCHMARK, "rgba(251,191,36,0.15)"),
+        ("Saveback", cum_saveback, "#2dd4bf", "rgba(45,212,191,0.15)"),
         ("Total income", cum_cash, "#a78bfa", "rgba(167,139,250,0.15)"),
     ]
     inc_tabs = st.tabs([v[0] for v in income_views])
@@ -488,7 +513,7 @@ with tab4:
             rs = ret_summary
 
             def _pct(v):
-                return f"{v:+.1%}" if v is not None else "—"
+                return f"{v:+.2%}" if v is not None else "—"
 
             st.markdown("**MWR — Money-Weighted Return** (Trade Republic method)")
             m1, m2 = st.columns(2)
@@ -524,10 +549,10 @@ with tab4:
                                                  line=dict(width=1, color="#0f0f0f")))
                 fig_rr.update_traces(hovertemplate=(
                     "<b>%{hovertext}</b><br>"
-                    "Volatility: %{x:.1f} %<br>"
-                    "Return: %{y:.1f} %<br>"
-                    "Weight: %{customdata[0]:.1f} %<br>"
-                    "P&L: %{customdata[1]:+,.0f} €<extra></extra>"))
+                    "Volatility: %{x:.2f} %<br>"
+                    "Return: %{y:.2f} %<br>"
+                    "Weight: %{customdata[0]:.2f} %<br>"
+                    "P&L: %{customdata[1]:+,.2f} €<extra></extra>"))
                 fig_rr.add_hline(y=0, line_dash="dot", line_color=theme.NEUTRAL)
                 fig_rr.update_layout(height=460)
                 st.plotly_chart(fig_rr, use_container_width=True)
@@ -585,16 +610,16 @@ with tab4:
             if dca:
                 st.subheader(f"Performance comparison — {BENCHMARK_NAME}")
                 c1, c2, c3 = st.columns(3)
-                c1.metric("Portfolio", f"{dca['real_value']:,.0f} €",
-                          delta=f"{dca['real_return']:+.1%}")
+                c1.metric("Portfolio", f"{dca['real_value']:,.2f} €",
+                          delta=f"{dca['real_return']:+.2%}")
                 if "dca_bench_value" in dca:
                     c2.metric(f"Same flows ({BENCHMARK_NAME})",
-                              f"{dca['dca_bench_value']:,.0f} €",
-                              delta=f"{dca['dca_bench_return']:+.1%}")
+                              f"{dca['dca_bench_value']:,.2f} €",
+                              delta=f"{dca['dca_bench_return']:+.2%}")
                 if "lump_sum_value" in dca:
                     c3.metric(f"Single upfront investment ({BENCHMARK_NAME})",
-                              f"{dca['lump_sum_value']:,.0f} €",
-                              delta=f"{dca['lump_sum_return']:+.1%}")
+                              f"{dca['lump_sum_value']:,.2f} €",
+                              delta=f"{dca['lump_sum_return']:+.2%}")
             else:
                 st.info("Comparison unavailable (no benchmark data).")
 
