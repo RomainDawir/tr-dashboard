@@ -9,11 +9,14 @@ Chaque test affiche OK / ÉCART.
 """
 import numpy as np
 import pandas as pd
+from pathlib import Path
 
 from parser import load_csv
-from portfolio import compute_holdings, compute_cashflow_summary
+from portfolio import (compute_holdings, compute_traded_names,
+                       compute_cashflow_summary)
 from market import (resolve_tickers, fetch_prices, convert_to_eur,
-                    fetch_history, convert_history_to_eur, get_currencies)
+                    fetch_history, convert_history_to_eur, get_currencies,
+                    flag_price_mismatches)
 from metrics import (compute_daily_value, compute_total_return,
                      compute_return_summary, compute_metrics, compute_xirr,
                      compute_asset_risk_return)
@@ -29,21 +32,39 @@ def check(name, cond, detail=""):
 
 
 print("→ Chargement + prix (réseau)…")
-df = load_csv("transactions_export.csv")
-holdings = compute_holdings(df)
-holdings = resolve_tickers(holdings)
-holdings = fetch_prices(holdings)
+# Charge le CSV local comme l'app (EN ou FR, le plus récent).
+_csvs = sorted(Path(".").glob("*.csv"), key=lambda p: p.stat().st_mtime, reverse=True)
+_named = [p for p in _csvs if "transaction" in p.name.lower()]
+CSV = str((_named or _csvs or ["transactions_export.csv"])[0])
+df = load_csv(CSV)
+print(f"  fichier : {CSV}")
+
+# ── Pipeline IDENTIQUE à load_all (app.py) : sinon l'audit validerait un
+#    calcul différent de celui affiché. Univers complet (positions vendues
+#    incluses) + conversion pence + filet anti-prix-faux.
+universe = fetch_prices(resolve_tickers(compute_traded_names(df)))
+holdings = compute_holdings(df).merge(
+    universe[["name", "ticker", "current_price", "currency"]], on="name", how="left")
 holdings = convert_to_eur(holdings)
-holdings["pnl_eur"] = holdings["value_eur"] - holdings["total_cost"]
-total_val = holdings["value_eur"].sum()
-holdings["weight"] = holdings["value_eur"] / total_val * 100
 
 start = df["datetime"].min().strftime("%Y-%m-%d")
-tickers = holdings["ticker"].dropna().tolist() + [BENCH]
+tickers = sorted(set(universe["ticker"].dropna())) + [BENCH]
 prices = fetch_history(tickers, start)
-ccy = get_currencies(holdings); ccy[BENCH] = "EUR"
+ccy = get_currencies(universe); ccy[BENCH] = "EUR"
 prices_eur = convert_history_to_eur(prices, ccy, start)
-port_value, returns, asset_values = compute_daily_value(df, holdings, prices_eur)
+
+suspicious = [tk for tk, (_, _, ok)
+              in flag_price_mismatches(df, universe, prices_eur).items() if not ok]
+if suspicious:
+    prices_eur = prices_eur.drop(columns=[t for t in suspicious if t in prices_eur.columns])
+    holdings.loc[holdings["ticker"].isin(suspicious),
+                 ["current_price", "price_eur", "value_eur"]] = np.nan
+    print(f"  ⚠ tickers écartés (prix douteux) : {suspicious}")
+
+holdings["pnl_eur"] = holdings["value_eur"] - holdings["total_cost"]
+total_val = holdings["value_eur"].sum()
+holdings["weight"] = holdings["value_eur"] / total_val * 100 if total_val else np.nan
+port_value, returns, asset_values = compute_daily_value(df, universe, prices_eur)
 
 cf = compute_cashflow_summary(df)
 current_value = holdings.loc[holdings["value_eur"].notna(), "value_eur"].sum()
