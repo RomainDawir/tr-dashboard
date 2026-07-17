@@ -2,6 +2,13 @@ import numpy as np
 import pandas as pd
 
 
+# Un mouvement de ±50% sur la valeur TOTALE du portefeuille en une seule journée
+# n'existe pas dans la vraie vie : c'est un prix Yahoo aberrant (tick pourri,
+# ligne mal résolue). On écarte ces rendements pour qu'un seul point de données
+# ne fasse pas exploser le TWR (qui est un produit) ni le Sharpe/vol qui en dérivent.
+MAX_DAILY_RETURN = 0.5
+
+
 def compute_daily_value(df, positions, prices_eur):
     """Reconstruit la valeur quotidienne et les rendements TWR du portefeuille.
 
@@ -113,6 +120,10 @@ def compute_daily_value(df, positions, prices_eur):
     returns.iloc[0] = np.nan
     returns[value_yesterday.abs() < 1e-6] = np.nan  # pas encore de positions
     returns = returns.dropna()
+
+    # Garde-fou anti-donnée-aberrante : un rendement quotidien > ±50% sur le
+    # portefeuille entier trahit un prix faussé, pas un vrai mouvement de marché.
+    returns = returns[returns.abs() <= MAX_DAILY_RETURN]
 
     # Valeurs quotidiennes par actif (pour l'allocation dans le temps)
     asset_values = (shares * prices_eur[tickers]).loc[port_value.index]
@@ -252,34 +263,49 @@ def compute_xirr(dates, amounts):
     """Taux de rendement interne annualisé (résolution par bissection).
 
     Convention : flux sortants (achats) négatifs, entrants (ventes + valeur
-    finale) positifs. Retourne le taux annuel r tel que la VAN soit nulle.
+    finale) positifs. Retourne le taux annuel r tel que la VAN soit nulle, ou
+    None si le calcul n'aboutit pas (flux insuffisants, pas de changement de
+    signe, ou non-convergence).
     """
-    dates = list(dates)
-    cf = np.array(amounts, dtype=float)
-    if len(dates) < 2 or not (np.any(cf > 0) and np.any(cf < 0)):
+    # Écarter les flux non numériques : un seul NaN fausserait toute la VAN et
+    # ferait renvoyer la borne du solveur (le fameux +1000%).
+    pairs = [(d, float(a)) for d, a in zip(dates, amounts)
+             if pd.notna(a) and pd.notna(d) and np.isfinite(float(a))]
+    if len(pairs) < 2:
         return None
 
-    t0 = min(dates)
-    years = np.array([(d - t0).days / 365.0 for d in dates])
+    ds = [d for d, _ in pairs]
+    cf = np.array([a for _, a in pairs], dtype=float)
+    if not (np.any(cf > 0) and np.any(cf < 0)):
+        return None
+
+    t0 = min(ds)
+    years = np.array([(d - t0).days / 365.0 for d in ds])
 
     def npv(r):
         return np.sum(cf / (1.0 + r) ** years)
 
     lo, hi = -0.9999, 10.0
     f_lo, f_hi = npv(lo), npv(hi)
-    if f_lo * f_hi > 0:
+    if not (np.isfinite(f_lo) and np.isfinite(f_hi)) or f_lo * f_hi > 0:
         return None
 
+    root = (lo + hi) / 2.0
     for _ in range(200):
-        mid = (lo + hi) / 2.0
-        f_mid = npv(mid)
+        root = (lo + hi) / 2.0
+        f_mid = npv(root)
         if abs(f_mid) < 1e-7:
-            return mid
+            break
         if f_lo * f_mid < 0:
-            hi, f_hi = mid, f_mid
+            hi = root
         else:
-            lo, f_lo = mid, f_mid
-    return (lo + hi) / 2.0
+            lo, f_lo = root, f_mid
+
+    # Garde-fou : vérifier qu'on a bien trouvé un zéro et pas fini sur une borne.
+    scale = float(np.abs(cf).sum())
+    if scale == 0 or abs(npv(root)) > 1e-4 * scale:
+        return None
+    return root
 
 
 def compute_mwr_annualized(df, current_value, end_date=None):
@@ -342,18 +368,21 @@ def compute_metrics(returns, benchmark_returns=None, risk_free_rate=0.025):
     sharpe = (annual_return - risk_free_rate) / vol if vol > 0 else None
 
     downside = returns[returns < 0]
-    downside_vol = downside.std() * np.sqrt(252) if len(downside) > 0 else None
-    sortino = (annual_return - risk_free_rate) / downside_vol if downside_vol else None
+    # std exige ≥ 2 points (sinon NaN) ; downside_vol nul → Sortino indéfini
+    downside_vol = downside.std() * np.sqrt(252) if len(downside) > 1 else None
+    sortino = ((annual_return - risk_free_rate) / downside_vol
+               if downside_vol and np.isfinite(downside_vol) and downside_vol > 0
+               else None)
 
     cum = (1 + returns).cumprod()
     max_dd = ((cum - cum.cummax()) / cum.cummax()).min()
 
     result = {
-        "Annualised return": f"{annual_return:.1%}",
-        "Volatility": f"{vol:.1%}",
-        "Sharpe": f"{sharpe:.2f}" if sharpe else "N/A",
-        "Sortino": f"{sortino:.2f}" if sortino else "N/A",
-        "Max drawdown": f"{max_dd:.1%}",
+        "Annualised return": f"{annual_return:.2%}",
+        "Volatility": f"{vol:.2%}",
+        "Sharpe": f"{sharpe:.2f}" if sharpe is not None else "N/A",
+        "Sortino": f"{sortino:.2f}" if sortino is not None else "N/A",
+        "Max drawdown": f"{max_dd:.2%}",
     }
 
     # Beta et Alpha (nécessitent le benchmark)
@@ -373,7 +402,7 @@ def compute_metrics(returns, benchmark_returns=None, risk_free_rate=0.025):
                 bench_annual = (1 + bench).prod() ** (252 / len(bench)) - 1
                 alpha = annual_return - (risk_free_rate + beta * (bench_annual - risk_free_rate))
                 result["Beta"] = f"{beta:.2f}"
-                result["Alpha"] = f"{alpha:+.1%}"
+                result["Alpha"] = f"{alpha:+.2%}"
 
     return result
 
@@ -514,6 +543,11 @@ def compute_dca_vs_lump_sum(df, holdings, benchmark_prices):
     total_buys = -trades.loc[trades["type"] == "BUY", "amount"].sum()
     total_sells = trades.loc[trades["type"] == "SELL", "amount"].sum()
     net_invested = total_buys - total_sells
+
+    # Sans capital net positif (achats = ventes, ou export partiel), la
+    # comparaison DCA/lump-sum n'a pas de sens et diviserait par zéro.
+    if net_invested <= 0:
+        return None
 
     current_value = holdings["value_eur"].sum()
     real_return = (current_value - net_invested) / net_invested
