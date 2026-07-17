@@ -13,6 +13,22 @@ def clean_name(name):
     return name.strip()
 
 
+# Yahoo cote certaines Bourses en SOUS-UNITÉ : Londres en pence (GBp/GBX),
+# = 1/100 de livre. Sans correction, la valeur est surévaluée ×100 (on prend
+# le taux de la livre et on oublie de diviser par 100). Table : devise Yahoo →
+# (devise réelle pour le change, facteur d'échelle).
+_SUBUNIT = {"GBp": ("GBP", 0.01), "GBX": ("GBP", 0.01)}
+
+
+def _fx_base(currency):
+    """(devise de change, facteur d'échelle) pour une devise cotée par Yahoo.
+
+    Ex. « GBp » (pence) → (« GBP », 0.01) : convertir en livres puis appliquer
+    le taux GBP→EUR. Une devise normale se convertit telle quelle (facteur 1).
+    """
+    return _SUBUNIT.get(currency, (currency, 1.0))
+
+
 def resolve_tickers(holdings):
     """Convertit les ISINs en tickers Yahoo Finance.
 
@@ -67,12 +83,21 @@ def resolve_tickers(holdings):
 
 
 def _price_of(ticker):
-    """Prix de clôture le plus récent + devise, ou (None, None) si indisponible."""
+    """Prix de clôture le plus récent + devise, ou (None, None) si indisponible.
+
+    On prend la dernière clôture NON nulle sur ~1 mois : Yahoo renvoie souvent
+    un NaN sur le dernier jour (marché encore ouvert, décalage horaire — fréquent
+    pour les places asiatiques comme Hong Kong). Sans ce filtre, ce NaN était
+    pris pour un prix et contaminait la valeur de la position (« sans prix »),
+    tout en contournant le repli par ISIN (qui ne se déclenche que sur None).
+    """
     try:
         info = yf.Ticker(ticker)
-        data = info.history(period="5d")
-        if not data.empty:
-            return float(data["Close"].iloc[-1]), info.fast_info.get("currency", "EUR")
+        data = info.history(period="1mo")
+        if not data.empty and "Close" in data:
+            close = data["Close"].dropna()
+            if len(close):
+                return float(close.iloc[-1]), info.fast_info.get("currency", "EUR")
     except Exception:
         pass
     return None, None
@@ -144,36 +169,42 @@ def fetch_prices(holdings):
 def convert_to_eur(holdings):
     """Convertit tous les prix en EUR.
 
-    Pour les actifs cotés en USD, GBP, etc., télécharge le taux de change
-    et calcule la valeur en EUR.
+    Pour les actifs cotés en USD, GBP, GBp (pence), etc., télécharge le taux de
+    change et calcule la valeur en EUR. Les cotations en sous-unité (Londres en
+    pence GBp/GBX) sont d'abord ramenées à l'unité principale via `_fx_base`,
+    sinon la valeur serait surévaluée ×100.
     """
-    # Trouver les devises non-EUR à convertir
-    foreign = holdings["currency"].dropna().unique()
-    foreign = [c for c in foreign if c != "EUR"]
+    holdings = holdings.copy()
 
-    # Télécharger les taux de change
+    # Devises présentes → bases de change à télécharger (pence → GBP, etc.)
+    bases = set()
+    for ccy in holdings["currency"].dropna().unique():
+        base, _ = _fx_base(ccy)
+        if base != "EUR":
+            bases.add(base)
+
     fx_rates = {"EUR": 1.0}
-    for ccy in foreign:
+    for base in bases:
         try:
-            data = yf.download(f"{ccy}EUR=X", period="1d", progress=False)
+            data = yf.download(f"{base}EUR=X", period="1d", progress=False)
             if not data.empty:
                 close = data["Close"]
                 if isinstance(close, pd.DataFrame):
                     close = close.iloc[:, 0]
-                rate = float(close.iloc[-1])
-                fx_rates[ccy] = rate
-                print(f"  ✓ 1 {ccy} = {rate:.4f} EUR")
+                fx_rates[base] = float(close.iloc[-1])
+                print(f"  ✓ 1 {base} = {fx_rates[base]:.4f} EUR")
         except Exception as e:
-            print(f"  ✗ {ccy}→EUR : erreur - {e}")
-            fx_rates[ccy] = 1.0  # fallback : pas de conversion
+            print(f"  ✗ {base}→EUR : erreur - {e}")
+            fx_rates[base] = 1.0  # fallback : pas de conversion
 
-    # Appliquer la conversion
-    holdings = holdings.copy()
-    holdings["price_eur"] = holdings.apply(
-        lambda row: row["current_price"] * fx_rates.get(row["currency"], 1.0)
-        if row["current_price"] is not None else None,
-        axis=1,
-    )
+    def _to_eur(row):
+        price = row["current_price"]
+        if price is None or pd.isna(price):
+            return None
+        base, scale = _fx_base(row["currency"]) if pd.notna(row["currency"]) else ("EUR", 1.0)
+        return price * scale * fx_rates.get(base, 1.0)
+
+    holdings["price_eur"] = holdings.apply(_to_eur, axis=1)
     holdings["value_eur"] = holdings["price_eur"] * holdings["shares"]
     return holdings
 
@@ -213,22 +244,27 @@ def convert_history_to_eur(prices, tickers_currencies, start_date):
     if prices.empty:
         return prices
 
-    foreign = set(tickers_currencies.values()) - {"EUR"}
-    if not foreign:
+    # Bases de change nécessaires (pence → GBP, etc.), hors EUR
+    bases = set()
+    for ccy in tickers_currencies.values():
+        base, _ = _fx_base(ccy)
+        if base != "EUR":
+            bases.add(base)
+    if not bases:
         return prices
 
     fx = {}
-    for ccy in foreign:
+    for base in bases:
         try:
-            data = yf.download(f"{ccy}EUR=X", start=start_date, progress=False, auto_adjust=True)
+            data = yf.download(f"{base}EUR=X", start=start_date, progress=False, auto_adjust=True)
             if not data.empty:
                 close = data["Close"]
                 if isinstance(close, pd.DataFrame):
                     close = close.iloc[:, 0]
-                fx[ccy] = close
-                print(f"  ✓ {ccy}→EUR : {len(close)} jours")
+                fx[base] = close
+                print(f"  ✓ {base}→EUR : {len(close)} jours")
         except Exception as e:
-            print(f"  ✗ {ccy}→EUR : {e}")
+            print(f"  ✗ {base}→EUR : {e}")
 
     if not fx:
         return prices
@@ -240,8 +276,9 @@ def convert_history_to_eur(prices, tickers_currencies, start_date):
 
     result = prices.copy()
     for ticker, ccy in tickers_currencies.items():
-        if ccy != "EUR" and ticker in result.columns and ccy in fx_df.columns:
-            result[ticker] = result[ticker] * fx_df[ccy]
+        base, scale = _fx_base(ccy)
+        if ticker in result.columns and base != "EUR" and base in fx_df.columns:
+            result[ticker] = result[ticker] * scale * fx_df[base]
 
     return result
 
@@ -253,6 +290,54 @@ def get_currencies(holdings):
         if row["ticker"] and row["currency"]:
             currencies[row["ticker"]] = row["currency"]
     return currencies
+
+
+# Un ticker correct affiche un prix Yahoo ≈ au prix réellement payé (à la MÊME
+# date). Au-delà de ce facteur, c'est probablement un autre titre (résolution
+# ISIN/nom tombée à côté). On compare à la même date, donc la volatilité de
+# l'actif n'entre pas en jeu : un facteur fixe suffit (inutile de l'indexer sur
+# la volatilité). On garde une marge large pour tolérer bruit FX, dividendes et
+# splits modérés — le but est d'attraper les erreurs grossières (×10 et plus).
+PRICE_MISMATCH_FACTOR = 8
+
+
+def flag_price_mismatches(df, positions, prices_eur, factor=PRICE_MISMATCH_FACTOR):
+    """Repère les tickers dont le prix Yahoo ne colle pas aux transactions.
+
+    Pour chaque BUY/SELL, le prix réellement payé en EUR = |amount| / |shares|
+    (déjà en EUR, hors frais qui sont dans une colonne à part). On le compare au
+    prix Yahoo EUR du même jour et on prend la MÉDIANE des rapports sur toutes
+    les transactions de l'actif — robuste au bruit de change, aux dividendes et
+    à un tick isolé. Retourne dict ticker → (rapport_médian, n_trades, ok).
+    """
+    name_to_ticker = dict(zip(positions["name"], positions["ticker"]))
+    trades = df[df["type"].isin(["BUY", "SELL"])].copy()
+    trades["ticker"] = trades["name"].map(name_to_ticker)
+
+    verdicts = {}
+    for tk, group in trades.groupby("ticker"):
+        if tk is None or tk not in prices_eur.columns:
+            continue
+        series = prices_eur[tk].dropna()
+        if series.empty:
+            continue
+        ratios = []
+        for _, row in group.iterrows():
+            shares = abs(row["shares"]) if pd.notna(row["shares"]) else 0.0
+            amount = abs(row["amount"]) if pd.notna(row["amount"]) else 0.0
+            if shares <= 0 or amount <= 0:
+                continue
+            day = pd.Timestamp(row["datetime"])
+            day = (day.tz_localize(None) if day.tz is not None else day).normalize()
+            yahoo = series.asof(day)
+            if pd.notna(yahoo) and yahoo > 0:
+                ratios.append(yahoo / (amount / shares))
+        if not ratios:
+            continue
+        median_ratio = float(pd.Series(ratios).median())
+        ok = (1 / factor) <= median_ratio <= factor
+        verdicts[tk] = (median_ratio, len(ratios), ok)
+    return verdicts
 
 
 if __name__ == "__main__":
