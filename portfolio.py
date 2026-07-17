@@ -37,7 +37,9 @@ def compute_holdings(df):
 
             elif row["type"] == "SELL" and total_shares > 0:
                 avg_cost = total_cost / total_shares
-                sold_shares = abs(row["shares"])
+                # Borner à ce qu'on détient : un export partiel (achats manquants)
+                # pourrait sinon faire passer les parts et le coût en négatif.
+                sold_shares = min(abs(row["shares"]), total_shares)
                 total_shares -= sold_shares
                 total_cost -= sold_shares * avg_cost
 
@@ -153,7 +155,12 @@ def compute_cash_balance(df):
 CARD_TYPES = ["CARD_TRANSACTION", "CARD_TRANSACTION_INTERNATIONAL"]
 TRANSFER_OUT_TYPES = ["TRANSFER_INSTANT_OUTBOUND", "CUSTOMER_OUTBOUND_REQUEST"]
 # Types de dépôts (argent qui entre, hors ventes/dividendes)
-TRANSFER_IN_TYPES = ["TRANSFER_INBOUND", "CUSTOMER_INBOUND", "CUSTOMER_INPAYMENT"]
+TRANSFER_IN_TYPES = ["TRANSFER_INBOUND", "TRANSFER_INSTANT_INBOUND",
+                     "CUSTOMER_INBOUND", "CUSTOMER_INPAYMENT"]
+# Récompenses Trade Republic : « Saveback » (1 %/arrondis de la carte, crédités
+# en cash PUIS investis via un plan). Montant positif, sans parts — les parts
+# arrivent par des BUY séparés déjà comptés. C'est de l'argent offert (un revenu).
+REWARD_TYPES = ["BENEFITS_SAVEBACK"]
 
 
 def compute_monthly_history(df):
@@ -175,6 +182,8 @@ def compute_monthly_history(df):
         transfers_out = -group.loc[group["type"].isin(TRANSFER_OUT_TYPES), "amount"].sum()
         # Dépôts : montants positifs dans le CSV → total positif directement
         deposits = group.loc[group["type"].isin(TRANSFER_IN_TYPES), "amount"].sum()
+        # Saveback : récompense carte créditée (positive), un revenu
+        saveback = group.loc[group["type"].isin(REWARD_TYPES), "amount"].sum()
 
         rows.append({
             "year": year,
@@ -188,6 +197,7 @@ def compute_monthly_history(df):
             "card": round(card, 2),
             "transfers_out": round(transfers_out, 2),
             "deposits": round(deposits, 2),
+            "saveback": round(saveback, 2),
         })
 
     result = pd.DataFrame(rows).sort_values(["year", "month"]).reset_index(drop=True)
