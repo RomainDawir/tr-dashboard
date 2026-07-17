@@ -59,6 +59,15 @@ def load_csv(filepath):
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce")
 
+    # Un champ de trésorerie vide = aucun mouvement (0), pas une valeur inconnue.
+    # Trade Republic laisse parfois `amount`/`fee`/`tax` vides sur des micro-lignes
+    # (fractions de part sous le centime). Sans ce garde-fou, un seul NaN se
+    # propage et fausse des calculs entiers : coût total NaN, XIRR qui diverge
+    # jusqu'à afficher un MWR annualisé de +1000%.
+    for col in ["amount", "fee", "tax"]:
+        if col in df.columns:
+            df[col] = df[col].fillna(0.0)
+
     return df
 
 
