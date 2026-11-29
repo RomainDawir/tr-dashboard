@@ -65,8 +65,16 @@ def load_csv(filepath):
     # propage et fausse des calculs entiers : coût total NaN, XIRR qui diverge
     # jusqu'à afficher un MWR annualisé de +1000%.
     for col in ["amount", "fee", "tax"]:
-        if col in df.columns:
-            df[col] = df[col].fillna(0.0)
+        if col not in df.columns:
+            df[col] = 0.0
+        df[col] = df[col].fillna(0.0)
+
+    # Trésorerie réellement engagée par ligne : montant + frais + taxe (les deux
+    # derniers sont déjà négatifs). Pour un achat, c'est le vrai coût
+    # d'acquisition (frais de courtage et taxe sur les opérations de bourse
+    # compris) ; pour une vente, le produit net. Tous les calculs de capital
+    # investi, de coût et de plus-value s'appuient dessus, pour rester cohérents.
+    df["net_amount"] = df["amount"] + df["fee"] + df["tax"]
 
     return df
 

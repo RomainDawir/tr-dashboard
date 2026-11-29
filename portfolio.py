@@ -33,7 +33,7 @@ def compute_holdings(df):
         for _, row in group.sort_values("datetime").iterrows():
             if row["type"] == "BUY":
                 total_shares += row["shares"]
-                total_cost += -row["amount"]
+                total_cost += -row["net_amount"]
 
             elif row["type"] == "SELL" and total_shares > 0:
                 avg_cost = total_cost / total_shares
@@ -98,8 +98,8 @@ def compute_cashflow_summary(df):
     """
     trades = df[df["type"].isin(["BUY", "SELL", "MERGER"])].copy()
 
-    total_buys = -df.loc[df["type"] == "BUY", "amount"].sum()
-    total_sells = df.loc[df["type"] == "SELL", "amount"].sum()
+    total_buys = -df.loc[df["type"] == "BUY", "net_amount"].sum()
+    total_sells = df.loc[df["type"] == "SELL", "net_amount"].sum()
 
     # Plus-value réalisée : rejouer les ventes actif par actif au coût moyen
     realized_pnl = 0.0
@@ -109,12 +109,12 @@ def compute_cashflow_summary(df):
         for _, row in group.sort_values("datetime").iterrows():
             if row["type"] == "BUY":
                 shares += row["shares"]
-                cost += -row["amount"]
+                cost += -row["net_amount"]
             elif row["type"] == "SELL" and shares > 0:
                 avg = cost / shares
                 sold = abs(row["shares"])
                 sold = min(sold, shares)
-                realized_pnl += row["amount"] - sold * avg
+                realized_pnl += row["net_amount"] - sold * avg
                 shares -= sold
                 cost -= sold * avg
             elif row["type"] == "MERGER":
@@ -171,10 +171,10 @@ def compute_monthly_history(df):
 
     rows = []
     for (year, month), group in df.groupby(["year", "month"]):
-        invested = -group.loc[group["type"] == "BUY", "amount"].sum()
+        invested = -group.loc[group["type"] == "BUY", "net_amount"].sum()
         dividends = group.loc[group["type"] == "DIVIDEND", "amount"].sum()
         interests = group.loc[group["type"] == "INTEREST_PAYMENT", "amount"].sum()
-        sells = group.loc[group["type"] == "SELL", "amount"].sum()
+        sells = group.loc[group["type"] == "SELL", "net_amount"].sum()
         fees = -group["fee"].sum()
         taxes = -group["tax"].sum()
         # Dépenses : montants négatifs dans le CSV → négation pour un total positif

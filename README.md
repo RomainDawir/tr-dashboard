@@ -15,7 +15,7 @@ Trade Republic shows you your positions and P&L — but not much else. This tool
 
 - **Net worth at a glance** — investments + cash, broken down
 - **Value vs invested capital over time** — one honest curve, shaded green when you're in profit and red when under water, with 1M / 3M / 6M / YTD / 1Y / All period zoom. Sold positions are tracked too, so the line has no fake jumps on rebalancing days
-- **Two honest return figures** — MWR (money-weighted, the Trade Republic number) and TWR (time-weighted, your pure market return isolated from deposits)
+- **Three honest return figures** — the simple return Trade Republic shows (gain ÷ net invested), the true money-weighted return (MWR, computed as an XIRR) and the time-weighted return (TWR, your pure market performance, independent of when you invested)
 - **Performance over time** vs MSCI World benchmark (base 100 chart), plus a DCA-vs-lump-sum comparison
 - **Risk metrics** — volatility, Sharpe ratio, Sortino ratio, max drawdown, beta, alpha
 - **Cash flow history** — deposits vs expenses, monthly investment, dividends/interest, Saveback rewards, fees/taxes, with cumulative totals
@@ -132,13 +132,14 @@ To find the right ticker, search your ISIN on [finance.yahoo.com](https://financ
 
 | Metric | What it means |
 |--------|--------------|
-| MWR | Money-Weighted Return — the number Trade Republic shows you: capital gain ÷ net invested. Sensitive to when you put money in |
+| Return (TR method) | The number Trade Republic shows you: capital gain ÷ net invested. A simple return: it ignores *when* the money went in |
+| MWR | Money-Weighted Return, computed as an XIRR (annualised). Accounts for the timing and size of every deposit and withdrawal |
 | TWR | Time-Weighted Return — your portfolio's pure market return, unaffected by deposits/withdrawals |
 | Volatility | Annualised standard deviation of daily returns — how much the portfolio swings |
 | Sharpe ratio | Risk-adjusted return: (return - risk-free rate) / volatility. Higher is better, >1 is good |
 | Sortino ratio | Like Sharpe, but only penalises downside volatility. Higher is better |
 | Max drawdown | Largest peak-to-trough decline — the worst dip you experienced |
-| Beta | How much the portfolio moves with the benchmark. 1 = moves in lockstep, <1 = calmer |
+| Beta | How much the portfolio moves with the benchmark. 1 = moves in lockstep, <1 = calmer. Computed on weekly returns, so US and European closing times don't bias it |
 | Alpha | Return earned above what beta alone would predict — the value added vs the benchmark |
 
 ## Limitations
@@ -148,6 +149,7 @@ To find the right ticker, search your ISIN on [finance.yahoo.com](https://financ
 - **Currencies**: foreign-currency prices (USD, GBP, HKD, …) are converted to EUR, including **pence quotes (GBp/GBX, common on the London exchange)** which are correctly scaled — a frequent source of ×100 errors in other tools. Slight FX discrepancies with Trade Republic are normal (different rate sources/timing).
 - **Mergers & splits**: fund mergers / share consolidations are handled automatically, but only if Trade Republic records them as a `MERGER` transaction. A plain stock split not exported as a transaction isn't reconstructed.
 - **Saveback**: card-cashback rewards (`BENEFITS_SAVEBACK`) are cash credits — already counted in your cash balance and net worth, and shown as a reward line in the Cash flow tab. They aren't double-counted as capital you invested.
+- **Not a tax tool**: realised gains are computed at weighted average cost, fees included. That is not necessarily your taxable gain (Belgium, for instance, taxes capital gains realised from 2026 with its own reference-value rules). Use your broker's tax documents or an adviser for your return.
 - **Not financial advice**: This is a personal analysis tool. Don't make investment decisions based solely on these metrics.
 
 ## Contributing

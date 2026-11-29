@@ -81,8 +81,8 @@ print(f"  valeur actuelle    : {current_value:>12,.2f} €")
 print(f"  gain en capital    : {tr['capital_gain']:>12,.2f} €")
 print(f"  PV réalisée        : {cf['realized_pnl']:>12,.2f} €")
 print(f"  dividendes+intérêts: {tr['income']:>12,.2f} €")
-print(f"  MWR total          : {rs['mwr_total']:>12.4%}")
-print(f"  MWR annualisé      : {rs['mwr_annual']:>12.4%}")
+print(f"  Rendement simple   : {rs['simple_return']:>12.4%}")
+print(f"  MWR (XIRR, annuel) : {rs['mwr']:>12.4%}")
 print(f"  TWR total          : {rs['twr_total']:>12.4%}")
 print(f"  TWR annualisé      : {rs['twr_annual']:>12.4%}")
 print(f"  jours de rendement : {len(returns):>12d}")
@@ -90,8 +90,8 @@ print(f"  jours de rendement : {len(returns):>12d}")
 print("\n================  TESTS  ================")
 
 # 1. Réconciliation des flux : net investi = achats − ventes
-buys = -df.loc[df["type"] == "BUY", "amount"].sum()
-sells = df.loc[df["type"] == "SELL", "amount"].sum()
+buys = -df.loc[df["type"] == "BUY", "net_amount"].sum()
+sells = df.loc[df["type"] == "SELL", "net_amount"].sum()
 check("net_invested = Σbuys − Σsells",
       abs(cf["net_invested"] - (buys - sells)) < TOL,
       f"{cf['net_invested']:.2f} vs {buys - sells:.2f}")
@@ -113,16 +113,16 @@ check("capital_gain = réalisé + latent",
       abs(tr["capital_gain"] - (tr["realized_pnl"] + tr["unrealized_pnl"])) < TOL)
 
 # 5. MWR total = gain en capital / net investi (chiffre Trade Republic)
-check("MWR_total = capital_gain / net_investi",
-      abs(rs["mwr_total"] - tr["capital_gain"] / cf["net_invested"]) < 1e-9,
-      f"{rs['mwr_total']:.4%}")
+check("Rendement simple = capital_gain / net_investi",
+      abs(rs["simple_return"] - tr["capital_gain"] / cf["net_invested"]) < 1e-9,
+      f"{rs['simple_return']:.4%}")
 
 # 6. XIRR : la VAN des flux au taux trouvé doit être ≈ 0 (propriété définissante)
 trades = df[df["type"].isin(["BUY", "SELL"])]
 dts = [pd.Timestamp(d).tz_localize(None).normalize() for d in trades["datetime"]]
-amts = list(trades["amount"].astype(float))
+amts = list(trades["net_amount"].astype(float))   # mêmes flux que l'app : frais inclus
 dts.append(pd.Timestamp(end_date).normalize()); amts.append(float(current_value))
-r = rs["mwr_annual"]
+r = rs["mwr"]
 t0 = min(dts)
 years = np.array([(d - t0).days / 365.0 for d in dts])
 npv = np.sum(np.array(amts) / (1 + r) ** years)
@@ -130,9 +130,9 @@ check("XIRR : VAN(taux) ≈ 0", abs(npv) < 1.0, f"VAN = {npv:+.4f} €")
 
 # 7. MWR annualisé cohérent avec le total (même signe, ordre de grandeur plausible)
 span_years = (end_date - df["datetime"].min().tz_localize(None)).days / 365.0
-implied = (1 + rs["mwr_total"]) ** (1 / span_years) - 1
-check("MWR annualisé plausible vs total",
-      np.sign(r) == np.sign(rs["mwr_total"]) and abs(r - implied) < 0.15,
+implied = (1 + rs["simple_return"]) ** (1 / span_years) - 1
+check("MWR (XIRR) plausible vs rendement simple",
+      np.sign(r) == np.sign(rs["simple_return"]) and abs(r - implied) < 0.15,
       f"annualisé {r:.2%}, borne naïve {implied:.2%} sur {span_years:.2f} ans")
 
 # 8. TWR total recalculé indépendamment
@@ -158,12 +158,17 @@ check("Max drawdown recalculé",
       abs(float(metrics["Max drawdown"].strip("%")) / 100 - dd_indep) < 5e-4,
       f"{dd_indep:.2%}")
 
-# 12. Beta recalculé indépendamment (régression cov/var)
+# 12. Beta hebdomadaire recalculé indépendamment : autre méthode que l'app
+#     (indice de richesse relevé en fin de semaine, au lieu de composer les
+#     rendements journaliers), puis régression cov/var.
 if bench_ret is not None and "Beta" in metrics:
     common = returns.index.intersection(bench_ret.index)
-    p, b = returns.loc[common], bench_ret.loc[common]
+    def _weekly(r):
+        w = (1 + r.loc[common]).cumprod().resample("W").last().pct_change().dropna()
+        return w.iloc[:-1]                       # semaine en cours incomplète
+    p, b = _weekly(returns), _weekly(bench_ret)
     beta_indep = float(np.cov(p, b)[0, 1] / np.var(b, ddof=1))
-    check("Beta = cov(p,b)/var(b)",
+    check("Beta (hebdo) = cov(p,b)/var(b)",
           abs(float(metrics["Beta"]) - beta_indep) < 5e-3, f"{beta_indep:.3f}")
 
 # 13. Valeur du portefeuille = somme des positions valorisées

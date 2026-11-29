@@ -9,6 +9,16 @@ import pandas as pd
 MAX_DAILY_RETURN = 0.5
 
 
+def weekly_returns(daily_returns):
+    """Compose des rendements journaliers en rendements hebdomadaires.
+
+    Pour les mesures de co-mouvement (bêta, corrélations) entre titres cotés
+    sur des places aux heures de clôture différentes (Europe 17h30, US 22h).
+    """
+    weekly = (1 + daily_returns).resample("W").prod() - 1
+    return weekly.iloc[1:-1] if len(weekly) > 2 else weekly.iloc[0:0]
+
+
 def compute_daily_value(df, positions, prices_eur):
     """Reconstruit la valeur quotidienne et les rendements TWR du portefeuille.
 
@@ -155,7 +165,7 @@ def compute_networth_history(df, port_value):
 
     # Capital net investi = Σ (achats − ventes)
     flows = df[df["type"].isin(["BUY", "SELL"])]
-    invested = cumulate(day.loc[flows.index], -flows["amount"])
+    invested = cumulate(day.loc[flows.index], -flows["net_amount"])
 
     # Cash = cumul de TOUS les mouvements de trésorerie (achats, dépôts, dépenses…)
     cash = cumulate(day, df["amount"] + df["fee"] + df["tax"])
@@ -198,7 +208,7 @@ def compute_benchmark_value_history(df, benchmark_prices, index=None):
         if price <= 0:
             continue
         # BUY : amount négatif → parts achetées ; SELL : amount positif → parts vendues
-        share_changes.loc[day] += -row["amount"] / price
+        share_changes.loc[day] += -row["net_amount"] / price
 
     shares = share_changes.cumsum()
     value = shares * bench
@@ -331,7 +341,7 @@ def compute_mwr_annualized(df, current_value, end_date=None):
         if d.tz is not None:
             d = d.tz_localize(None)
         dates.append(d.normalize())
-        amounts.append(float(row["amount"]))   # BUY < 0, SELL > 0
+        amounts.append(float(row["net_amount"]))   # BUY < 0, SELL > 0 (frais inclus)
 
     end = end_date if end_date is not None else pd.Timestamp.now().normalize()
     dates.append(pd.Timestamp(end).normalize())
@@ -341,18 +351,21 @@ def compute_mwr_annualized(df, current_value, end_date=None):
 
 
 def compute_return_summary(df, current_value, returns, end_date=None):
-    """Réunit MWR et TWR, en total et annualisé, prêts à afficher.
+    """Réunit les trois mesures de rendement, prêtes à afficher.
 
-    - MWR (money-weighted) : rendement de ton capital, méthode Trade Republic.
-    - TWR (time-weighted)  : rendement du portefeuille indépendant des flux.
+    - simple_return : (valeur − net investi) / net investi. C'est le chiffre
+      affiché par Trade Republic. Il ignore QUAND l'argent a été versé : ce
+      n'est donc pas un rendement pondéré par les flux, malgré l'usage courant.
+    - mwr : le vrai rendement pondéré par les flux (money-weighted), c.-à-d. le
+      XIRR, annualisé par construction.
+    - twr_total / twr_annual : performance de marché, indépendante des flux.
     """
-    net_trades = df[df["type"].isin(["BUY", "SELL"])]
-    total_buys = -df.loc[df["type"] == "BUY", "amount"].sum()
-    total_sells = df.loc[df["type"] == "SELL", "amount"].sum()
+    total_buys = -df.loc[df["type"] == "BUY", "net_amount"].sum()
+    total_sells = df.loc[df["type"] == "SELL", "net_amount"].sum()
     net_invested = total_buys - total_sells
 
-    mwr_total = (current_value - net_invested) / net_invested if net_invested else None
-    mwr_annual = compute_mwr_annualized(df, current_value, end_date)
+    simple_return = (current_value - net_invested) / net_invested if net_invested else None
+    mwr = compute_mwr_annualized(df, current_value, end_date)
 
     twr_total = twr_annual = None
     if returns is not None and len(returns):
@@ -361,8 +374,8 @@ def compute_return_summary(df, current_value, returns, end_date=None):
         twr_annual = growth ** (252 / len(returns)) - 1
 
     return {
-        "mwr_total": mwr_total,
-        "mwr_annual": mwr_annual,
+        "simple_return": simple_return,
+        "mwr": mwr,
         "twr_total": twr_total,
         "twr_annual": twr_annual,
     }
@@ -403,11 +416,20 @@ def compute_metrics(returns, benchmark_returns=None, risk_free_rate=0.025):
             port = returns.loc[common]
             bench = benchmark_returns.loc[common]
 
-            # Même ddof pour covariance et variance (matrice de covariance)
-            cov_matrix = np.cov(port, bench)
-            cov = cov_matrix[0, 1]
-            var_bench = cov_matrix[1, 1]
-            beta = cov / var_bench if var_bench > 0 else None
+            # Bêta sur rendements HEBDOMADAIRES : les actions US clôturent à
+            # 22h, les ETF européens à 17h30. En journalier, une partie des
+            # nouvelles n'apparaît que le lendemain d'un côté, ce qui sous-estime
+            # le lien (bêta biaisé vers le bas). Sur une semaine, ce décalage
+            # devient négligeable.
+            port_w = weekly_returns(port)
+            bench_w = weekly_returns(bench)
+            common_w = port_w.index.intersection(bench_w.index)
+            beta = None
+            if len(common_w) >= 20:
+                # Même ddof pour covariance et variance (matrice de covariance)
+                cov_matrix = np.cov(port_w.loc[common_w], bench_w.loc[common_w])
+                var_bench = cov_matrix[1, 1]
+                beta = cov_matrix[0, 1] / var_bench if var_bench > 0 else None
 
             if beta is not None:
                 bench_annual = (1 + bench).prod() ** (252 / len(bench)) - 1
@@ -425,8 +447,11 @@ def compute_portfolio_correlation(returns, holdings, prices_eur):
     if len(available) < 2:
         return None
 
-    asset_returns = prices_eur[available].pct_change().dropna()
-    if len(asset_returns) < 30:
+    # Hebdomadaire, pour la même raison que le bêta : en journalier, une action
+    # US et un ETF européen ne « voient » pas les mêmes nouvelles le même jour
+    # (clôtures à 22h vs 17h30), ce qui sous-estime leur corrélation.
+    asset_returns = weekly_returns(prices_eur[available].pct_change().dropna())
+    if len(asset_returns) < 26:
         return None
 
     corr_matrix = asset_returns.corr()
@@ -513,20 +538,10 @@ def compute_asset_risk_return(holdings, prices_eur, trading_days=252, min_days=1
 
     if not rows:
         return None
-    result = pd.DataFrame(rows)
-
-    # Écarter les « lottery tickets » au rendement annualisé aberrant
-    # (méthode de Tukey : hors de [Q1 − 1.5·IQR, Q3 + 1.5·IQR]). Ces
-    # positions minuscules mais explosives écrasent l'échelle du scatter
-    # sans peser dans le portefeuille.
-    if len(result) >= 5:
-        r = result["annual_return"]
-        q1, q3 = r.quantile(0.25), r.quantile(0.75)
-        iqr = q3 - q1
-        keep = (r >= q1 - 1.5 * iqr) & (r <= q3 + 1.5 * iqr)
-        result = result[keep]
-
-    return result.reset_index(drop=True)
+    # Tous les actifs sont conservés, y compris les plus extrêmes : ce sont
+    # précisément ceux qu'on veut voir. (Un ancien filtre statistique les
+    # retirait sans prévenir.) Seul `min_days` exclut, et l'app le signale.
+    return pd.DataFrame(rows)
 
 
 def compute_dca_vs_lump_sum(df, holdings, benchmark_prices):
@@ -551,8 +566,8 @@ def compute_dca_vs_lump_sum(df, holdings, benchmark_prices):
     end_price = bench.iloc[-1]
 
     # Argent frais réel = achats - ventes (le cash recyclé s'annule)
-    total_buys = -trades.loc[trades["type"] == "BUY", "amount"].sum()
-    total_sells = trades.loc[trades["type"] == "SELL", "amount"].sum()
+    total_buys = -trades.loc[trades["type"] == "BUY", "net_amount"].sum()
+    total_sells = trades.loc[trades["type"] == "SELL", "net_amount"].sum()
     net_invested = total_buys - total_sells
 
     # Sans capital net positif (achats = ventes, ou export partiel), la
@@ -588,9 +603,9 @@ def compute_dca_vs_lump_sum(df, holdings, benchmark_prices):
         price = bench.loc[future[0]]
 
         if row["type"] == "BUY":
-            bench_shares += -row["amount"] / price
+            bench_shares += -row["net_amount"] / price
         elif row["type"] == "SELL":
-            bench_shares -= row["amount"] / price  # amount positif pour un SELL
+            bench_shares -= row["net_amount"] / price  # positif pour un SELL
 
     dca_bench_value = bench_shares * end_price
     result["dca_bench_value"] = dca_bench_value

@@ -309,10 +309,10 @@ with tab1:
 
         c4, c5, c6 = st.columns(3)
         c4.metric("Net invested", f"{total_return['net_invested']:,.2f} €")
-        mwr = ret_summary.get("mwr_total")
+        simple_ret = ret_summary.get("simple_return")
         twr = ret_summary.get("twr_total")
-        c5.metric("MWR (Trade Republic)",
-                  f"{mwr:+.2%}" if mwr is not None else "—",
+        c5.metric("Return (TR method)",
+                  f"{simple_ret:+.2%}" if simple_ret is not None else "—",
                   delta=f"{total_return['capital_gain']:+,.2f} €", delta_color="off")
         c6.metric("TWR (market)", f"{twr:+.2%}" if twr is not None else "—")
 
@@ -547,12 +547,15 @@ with tab4:
             def _pct(v):
                 return f"{v:+.2%}" if v is not None else "—"
 
-            st.markdown("**MWR — Money-Weighted Return** (Trade Republic method)")
+            # Le total « méthode TR » est un rendement simple (gain ÷ net
+            # investi) ; le vrai rendement pondéré par les flux est le XIRR.
+            st.markdown("**Return on the money you invested**")
             m1, m2 = st.columns(2)
-            m1.metric("Total", _pct(rs.get("mwr_total")))
-            m2.metric("Annualised", _pct(rs.get("mwr_annual")))
+            m1.metric("Total — Trade Republic method", _pct(rs.get("simple_return")))
+            m2.metric("Annualised — MWR (XIRR)", _pct(rs.get("mwr")))
 
-            st.markdown("**TWR — Time-Weighted Return** (market performance)")
+            st.markdown("**TWR — Time-Weighted Return** (market performance, "
+                        "independent of when you invested)")
             t1, t2 = st.columns(2)
             t1.metric("Total", _pct(rs.get("twr_total")))
             t2.metric("Annualised", _pct(rs.get("twr_annual")))
@@ -591,6 +594,12 @@ with tab4:
                 fig_rr.add_hline(y=0, line_dash="dot", line_color=theme.NEUTRAL)
                 fig_rr.update_layout(height=CHART_H_SQUARE)
                 st.plotly_chart(fig_rr, use_container_width=True)
+                # Transparence : dire quels actifs manquent, plutôt que de les taire.
+                not_shown = holdings.loc[priced & ~holdings["ticker"].isin(asset_risk["ticker"]),
+                                         "name"].tolist()
+                if not_shown:
+                    st.caption("Not shown (less than ~6 months of price history, too short "
+                               "to annualise): " + ", ".join(not_shown))
 
             if contribution is not None and len(contribution) > 0:
                 st.divider()
