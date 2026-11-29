@@ -1,0 +1,20 @@
+# Données personnelles — ne JAMAIS partager / committer
+*.csv
+# …sauf le portefeuille de DÉMO (données 100% fictives : captures d'écran + essai rapide)
+!/sample_portfolio.csv
+# Dossier perso d'anciens exports : jamais publié, quoi qu'il contienne
+other_CSV/
+
+# Caches Python
+__pycache__/
+*.pyc
+
+# macOS
+.DS_Store
+
+# Claude Code (mémoire perso + config locale)
+.claude/
+
+# Environnements virtuels
+venv/
+.venv/

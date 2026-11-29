@@ -28,7 +28,6 @@ from metrics import (
     compute_dca_vs_lump_sum,
     compute_allocation_history,
     compute_contribution,
-    compute_rolling_metrics,
     compute_return_windows,
 )
 from market import (
@@ -40,6 +39,7 @@ from market import (
     get_currencies,
     flag_price_mismatches,
 )
+from geography import compute_geo_allocation, compute_region_allocation
 
 st.set_page_config(page_title="tr-portfolio", layout="wide", page_icon="📈")
 theme.register()
@@ -47,6 +47,11 @@ theme.register()
 BENCHMARK_TICKER = "IWDA.AS"   # iShares Core MSCI World (Acc), en EUR
 BENCHMARK_NAME = "MSCI World"
 APP_DIR = Path(__file__).parent
+
+# Hauteurs de graphique communes : des blocs de tailles alignées d'un onglet à
+# l'autre donnent un rendu nettement plus net qu'une hauteur choisie au cas par cas.
+CHART_H = 340        # graphique standard (séries temporelles, barres)
+CHART_H_SQUARE = 420  # graphiques « carrés » (camemberts, nuage, heatmap)
 
 
 def find_local_csv():
@@ -171,21 +176,27 @@ def load_all(csv_bytes):
     bench_value = compute_benchmark_value_history(
         df, benchmark_prices, index=port_value.index if len(port_value) else None)
 
+    geo, geo_infos = compute_geo_allocation(holdings)
+    # `holdings` et non `geo` : les régions doivent s'agréger sur la répartition
+    # COMPLÈTE (le regroupement des petits pays de `geo` masquerait Inde,
+    # Taïwan… et sous-estimerait les émergents).
+    regions = compute_region_allocation(holdings)
+
     ticker_to_name = dict(zip(universe["ticker"], universe["name"]))
     alloc_history = compute_allocation_history(asset_values, ticker_to_name)
     contribution = compute_contribution(asset_values, prices_eur, ticker_to_name)
-    rolling = compute_rolling_metrics(returns)
     return_windows = compute_return_windows(returns) if enough else {}
 
     return {
         "df": df, "holdings": holdings, "history": history, "perf": perf,
         "metrics": metrics, "corr_data": corr_data, "dca": dca,
         "alloc_history": alloc_history, "contribution": contribution,
-        "rolling": rolling, "return_windows": return_windows,
+        "return_windows": return_windows,
         "cashflow": cashflow, "total_return": total_return, "networth": networth,
         "ret_summary": ret_summary, "bench_value": bench_value,
         "asset_risk": asset_risk, "cash": cash, "net_worth": net_worth,
         "suspicious": set(suspicious),
+        "geo": geo, "geo_infos": geo_infos, "regions": regions,
     }
 
 
@@ -228,7 +239,6 @@ corr_data = data["corr_data"]
 dca = data["dca"]
 alloc_history = data["alloc_history"]
 contribution = data["contribution"]
-rolling = data["rolling"]
 return_windows = data["return_windows"]
 cashflow = data["cashflow"]
 total_return = data["total_return"]
@@ -239,6 +249,9 @@ asset_risk = data["asset_risk"]
 cash = data["cash"]
 net_worth = data["net_worth"]
 suspicious = data["suspicious"]
+geo = data["geo"]
+geo_infos = data["geo_infos"]
+regions = data["regions"]
 
 priced = holdings["value_eur"].notna()
 total_value = holdings.loc[priced, "value_eur"].sum()
@@ -256,12 +269,11 @@ unpriced = holdings[holdings["ticker"].notna() & holdings["value_eur"].isna()]
 
 # ─── Sidebar (métriques + méta) ──────────────────────────────────
 with st.sidebar:
+    # Un seul chiffre sur toute la largeur (deux colonnes tronquaient les
+    # montants), la décomposition en texte compact juste dessous. Le détail
+    # complet est dans l'onglet Overview : inutile de le dupliquer ici.
     st.metric("Net worth", f"{net_worth:,.2f} €")
-    s1, s2 = st.columns(2)
-    s1.metric("Investments", f"{total_value:,.2f} €")
-    s2.metric("Cash", f"{cash:,.2f} €")
-    if ret_summary.get("mwr_total") is not None:
-        st.metric("MWR (Trade Republic)", f"{ret_summary['mwr_total']:+.2%}")
+    st.caption(f"Investments **{total_value:,.2f} €** · Cash **{cash:,.2f} €**")
     st.divider()
     rng = f"{df['datetime'].min().date()} → {df['datetime'].max().date()}"
     st.caption(f"Source: {source_name}")
@@ -343,7 +355,7 @@ with tab1:
         fig_nw.add_trace(go.Scatter(x=x, y=value, name="Value",
                                     line=dict(width=2.5, color=theme.ACCENT),
                                     hovertemplate="%{y:,.2f} €<extra>Value</extra>"))
-        fig_nw.update_layout(xaxis_title="", yaxis_title="€", height=320,
+        fig_nw.update_layout(xaxis_title="", yaxis_title="€", height=CHART_H,
                              hovermode="x unified")
         st.plotly_chart(fig_nw, use_container_width=True)
 
@@ -364,7 +376,7 @@ with tab1:
         fig_alloc = px.pie(alloc, values="value_eur", names="name", hole=0.55,
                            color_discrete_sequence=theme.COLORWAY)
         fig_alloc.update_traces(textinfo="label+percent", textposition="outside")
-        fig_alloc.update_layout(showlegend=False, height=420)
+        fig_alloc.update_layout(showlegend=False, height=CHART_H_SQUARE)
         st.plotly_chart(fig_alloc, use_container_width=True)
 
     with right:
@@ -374,7 +386,7 @@ with tab1:
                          color="pnl_eur", color_continuous_scale=theme.PNL_SCALE,
                          color_continuous_midpoint=0)
         fig_pnl.update_layout(yaxis_title="", xaxis_title="P&L (€)",
-                              coloraxis_showscale=False, height=420)
+                              coloraxis_showscale=False, height=CHART_H_SQUARE)
         st.plotly_chart(fig_pnl, use_container_width=True)
 
 # ─── TAB 2 : Positions ──────────────────────────────────────────
@@ -417,6 +429,26 @@ with tab2:
 
 # ─── TAB 3 : Flux ───────────────────────────────────────────────
 with tab3:
+    # ─── Patrimoine total dans le temps (placements + cash) ───
+    if networth is not None and not networth.empty and "networth" in networth.columns:
+        st.subheader("Net worth over time")
+        st.caption("Investments + cash, stacked.")
+        fig_nwt = go.Figure()
+        fig_nwt.add_trace(go.Scatter(
+            x=networth.index, y=networth["value"], name="Investments",
+            mode="lines", line=dict(width=0), stackgroup="nw",
+            fillcolor="rgba(59,130,246,0.5)",
+            hovertemplate="%{y:,.2f} €<extra>Investments</extra>"))
+        fig_nwt.add_trace(go.Scatter(
+            x=networth.index, y=networth["cash"], name="Cash",
+            mode="lines", line=dict(width=0), stackgroup="nw",
+            fillcolor="rgba(45,212,191,0.5)",
+            hovertemplate="%{y:,.2f} €<extra>Cash</extra>"))
+        fig_nwt.update_layout(xaxis_title="", yaxis_title="€", height=CHART_H,
+                              hovermode="x unified")
+        st.plotly_chart(fig_nwt, use_container_width=True)
+        st.divider()
+
     # Ordre = trajet de l'argent : entrées/sorties du compte → investi →
     # gagné (div/intérêts) → cumuls → coûts (frais/taxes) tout en bas.
     total_card = history["card"].sum()
@@ -440,13 +472,13 @@ with tab3:
         fig_exp.add_trace(go.Bar(x=history["date"], y=-history["transfers_out"],
                                  name="Outbound transfers", marker_color="#fb923c"))
         fig_exp.add_hline(y=0, line_width=1, line_color=theme.NEUTRAL)
-        fig_exp.update_layout(barmode="relative", xaxis_title="", yaxis_title="€", height=340)
+        fig_exp.update_layout(barmode="relative", xaxis_title="", yaxis_title="€", height=CHART_H)
         st.plotly_chart(fig_exp, use_container_width=True)
         st.divider()
 
     st.subheader("Monthly investment")
     fig_inv = px.bar(history, x="date", y="invested", color_discrete_sequence=[theme.ACCENT])
-    fig_inv.update_layout(xaxis_title="", yaxis_title="€", height=320)
+    fig_inv.update_layout(xaxis_title="", yaxis_title="€", height=CHART_H)
     st.plotly_chart(fig_inv, use_container_width=True)
 
     st.subheader("Dividends, interest & Saveback")
@@ -460,7 +492,7 @@ with tab3:
                                 name="Interest", marker_color=theme.BENCHMARK))
     fig_income.add_trace(go.Bar(x=history["date"], y=history["saveback"],
                                 name="Saveback", marker_color="#2dd4bf"))
-    fig_income.update_layout(barmode="stack", xaxis_title="", yaxis_title="€", height=320)
+    fig_income.update_layout(barmode="stack", xaxis_title="", yaxis_title="€", height=CHART_H)
     st.plotly_chart(fig_income, use_container_width=True)
 
     st.divider()
@@ -490,7 +522,7 @@ with tab3:
                 x=history["date"], y=series, mode="lines", name=label,
                 line=dict(width=2.5, color=line_color),
                 fill="tozeroy", fillcolor=fill_color))
-            fig_ci.update_layout(xaxis_title="", yaxis_title="€", height=340)
+            fig_ci.update_layout(xaxis_title="", yaxis_title="€", height=CHART_H)
             st.plotly_chart(fig_ci, use_container_width=True, key=f"cum_income_{label}")
 
     st.divider()
@@ -526,10 +558,13 @@ with tab4:
             t2.metric("Annualised", _pct(rs.get("twr_annual")))
 
             st.divider()
+            # Grille de 3 : les 6 métriques remplissent exactement 2 rangées.
+            # Sur 4 colonnes, les 2 dernières restaient orphelines et la grille
+            # paraissait cassée.
             items = [(k, v) for k, v in metrics.items() if k != "Annualised return"]
-            for i in range(0, len(items), 4):
-                cols = st.columns(4)
-                for col, (key, val) in zip(cols, items[i:i + 4]):
+            for i in range(0, len(items), 3):
+                cols = st.columns(3)
+                for col, (key, val) in zip(cols, items[i:i + 3]):
                     col.metric(key, val)
 
             if asset_risk is not None and not asset_risk.empty:
@@ -554,7 +589,7 @@ with tab4:
                     "Weight: %{customdata[0]:.2f} %<br>"
                     "P&L: %{customdata[1]:+,.2f} €<extra></extra>"))
                 fig_rr.add_hline(y=0, line_dash="dot", line_color=theme.NEUTRAL)
-                fig_rr.update_layout(height=460)
+                fig_rr.update_layout(height=CHART_H_SQUARE)
                 st.plotly_chart(fig_rr, use_container_width=True)
 
             if contribution is not None and len(contribution) > 0:
@@ -565,50 +600,20 @@ with tab4:
                                color_continuous_scale=theme.PNL_SCALE,
                                color_continuous_midpoint=0)
                 fig_c.update_layout(xaxis_title="Gain (€)", yaxis_title="",
-                                    coloraxis_showscale=False, height=420)
+                                    coloraxis_showscale=False, height=CHART_H_SQUARE)
                 st.plotly_chart(fig_c, use_container_width=True)
 
             st.divider()
             st.subheader("Drawdown")
             fig_dd = px.area(perf, x=perf.index, y="drawdown")
             fig_dd.update_traces(line_color=theme.LOSS, fillcolor="rgba(239,68,68,0.15)")
-            fig_dd.update_layout(xaxis_title="", yaxis_title="Drawdown (%)", height=360)
+            fig_dd.update_layout(xaxis_title="", yaxis_title="Drawdown (%)", height=CHART_H)
             st.plotly_chart(fig_dd, use_container_width=True)
-
-            if rolling is not None and not rolling.empty:
-                st.divider()
-                st.subheader("Rolling metrics (90 days)")
-                roll_vol, roll_sharpe = st.tabs(["Volatility", "Sharpe"])
-                with roll_vol:
-                    fig_vol = px.line(rolling, x=rolling.index, y="vol_rolling",
-                                      color_discrete_sequence=[theme.NEUTRAL])
-                    fig_vol.update_layout(xaxis_title="", yaxis_title="Volatility (%)", height=340)
-                    st.plotly_chart(fig_vol, use_container_width=True, key="roll_vol")
-                with roll_sharpe:
-                    fig_sh = px.line(rolling, x=rolling.index, y="sharpe_rolling",
-                                     color_discrete_sequence=[theme.ACCENT])
-                    fig_sh.add_hline(y=1.0, line_dash="dash", line_color=theme.NEUTRAL)
-                    fig_sh.update_layout(xaxis_title="", yaxis_title="Sharpe", height=340)
-                    st.plotly_chart(fig_sh, use_container_width=True, key="roll_sharpe")
 
         # ── Sous-onglet 2 : Comparaison benchmark ──
         with sub_bench:
-            if perf is not None:
-                st.subheader(f"Performance vs {BENCHMARK_NAME} (base 100)")
-                fig_perf = go.Figure()
-                fig_perf.add_trace(go.Scatter(x=perf.index, y=perf["portfolio"],
-                                              name="Portfolio",
-                                              line=dict(width=2.5, color=theme.ACCENT)))
-                if "benchmark" in perf.columns:
-                    fig_perf.add_trace(go.Scatter(x=perf.index, y=perf["benchmark"],
-                                                  name=BENCHMARK_NAME,
-                                                  line=dict(width=1.5, dash="dash",
-                                                            color=theme.BENCHMARK)))
-                fig_perf.update_layout(xaxis_title="", yaxis_title="Base 100", height=380)
-                st.plotly_chart(fig_perf, use_container_width=True)
-
+            # Chiffres d'abord, graphique ensuite — même ordre que les autres onglets.
             if dca:
-                st.subheader(f"Performance comparison — {BENCHMARK_NAME}")
                 c1, c2, c3 = st.columns(3)
                 c1.metric("Portfolio", f"{dca['real_value']:,.2f} €",
                           delta=f"{dca['real_return']:+.2%}")
@@ -623,8 +628,63 @@ with tab4:
             else:
                 st.info("Comparison unavailable (no benchmark data).")
 
+            if perf is not None:
+                st.subheader(f"Performance vs {BENCHMARK_NAME} (base 100)")
+                fig_perf = go.Figure()
+                fig_perf.add_trace(go.Scatter(x=perf.index, y=perf["portfolio"],
+                                              name="Portfolio",
+                                              line=dict(width=2.5, color=theme.ACCENT)))
+                if "benchmark" in perf.columns:
+                    fig_perf.add_trace(go.Scatter(x=perf.index, y=perf["benchmark"],
+                                                  name=BENCHMARK_NAME,
+                                                  line=dict(width=1.5,
+                                                            color=theme.BENCHMARK)))
+                fig_perf.update_layout(xaxis_title="", yaxis_title="Base 100", height=CHART_H)
+                st.plotly_chart(fig_perf, use_container_width=True)
+
         # ── Sous-onglet 3 : Diversification ──
         with sub_div:
+            if geo is not None and not geo.empty:
+                st.subheader("Geographic exposure")
+                st.caption("ETFs are broken down into their underlying countries "
+                           "(an MSCI World is ~71% US), so this shows your **real** "
+                           "country exposure — not just where each fund is listed. "
+                           "Index weights are approximate.")
+                geo_view = st.radio("Breakdown", ["Countries", "Regions"],
+                                    horizontal=True, label_visibility="collapsed")
+                gdf = geo if geo_view == "Countries" else regions
+                label_col = "country" if geo_view == "Countries" else "region"
+
+                g1, g2 = st.columns([3, 2])
+                with g1:
+                    fig_geo = px.pie(gdf, values="value_eur", names=label_col, hole=0.55,
+                                     color_discrete_sequence=theme.COLORWAY)
+                    fig_geo.update_traces(
+                        textinfo="label+percent", textposition="outside",
+                        hovertemplate="<b>%{label}</b><br>%{value:,.2f} €"
+                                      "<br>%{percent}<extra></extra>")
+                    fig_geo.update_layout(showlegend=False, height=CHART_H_SQUARE)
+                    st.plotly_chart(fig_geo, use_container_width=True)
+                with g2:
+                    top = gdf.iloc[0]
+                    st.metric(f"Largest exposure — {top[label_col]}",
+                              f"{top['weight']:.2f} %", f"{top['value_eur']:,.2f} €",
+                              delta_color="off")
+                    st.dataframe(
+                        gdf[[label_col, "value_eur", "weight"]],
+                        use_container_width=True, hide_index=True,
+                        column_config={
+                            label_col: "Area",
+                            "value_eur": st.column_config.NumberColumn("Value", format="%.2f €"),
+                            "weight": st.column_config.NumberColumn("Weight", format="%.2f%%"),
+                        })
+                if geo_infos.get("unallocated_value", 0) > 0:
+                    names = ", ".join(geo_infos.get("unallocated_names", [])[:5])
+                    st.caption(f"⚠️ {geo_infos['unallocated_value']:,.2f} € couldn't be "
+                               f"mapped to a country ({names}) — shown as “Non ventilé”. "
+                               "Add its ISIN in `geography.py` to fix it.")
+                st.divider()
+
             if corr_data:
                 avg = corr_data["avg_correlation"]
                 level = ("Excellent" if avg < 0.3 else "Good" if avg < 0.5
@@ -638,7 +698,7 @@ with tab4:
                 fig_corr = px.imshow(matrix_display, text_auto=".2f",
                                      color_continuous_scale=theme.CORR_SCALE,
                                      zmin=-1, zmax=1, aspect="auto")
-                fig_corr.update_layout(height=500)
+                fig_corr.update_layout(height=CHART_H_SQUARE)
                 st.plotly_chart(fig_corr, use_container_width=True)
                 st.divider()
 
@@ -647,6 +707,6 @@ with tab4:
                 fig_at = px.area(alloc_history, x=alloc_history.index,
                                  y=alloc_history.columns,
                                  color_discrete_sequence=theme.COLORWAY)
-                fig_at.update_layout(xaxis_title="", yaxis_title="Weight (%)", height=380,
+                fig_at.update_layout(xaxis_title="", yaxis_title="Weight (%)", height=CHART_H,
                                      legend=dict(orientation="h", y=-0.2))
                 st.plotly_chart(fig_at, use_container_width=True)

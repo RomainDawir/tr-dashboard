@@ -1,6 +1,8 @@
-# tr-portfolio
+# tr-dashboard
 
 A local dashboard to analyse your [Trade Republic](https://traderepublic.com) portfolio from your transaction export CSV.
+
+![Overview](docs/overview.png)
 
 Built with Python, Streamlit, and Yahoo Finance.
 
@@ -17,6 +19,7 @@ Trade Republic shows you your positions and P&L — but not much else. This tool
 - **Performance over time** vs MSCI World benchmark (base 100 chart), plus a DCA-vs-lump-sum comparison
 - **Risk metrics** — volatility, Sharpe ratio, Sortino ratio, max drawdown, beta, alpha
 - **Cash flow history** — deposits vs expenses, monthly investment, dividends/interest, Saveback rewards, fees/taxes, with cumulative totals
+- **Geographic exposure** — your *real* country and region exposure: ETFs are broken down into their underlying countries (an MSCI World is ~71% US)
 - **Diversification** — allocation over time, per-asset risk/return, correlation heatmap
 - **Drawdown chart** — visualise the dips
 
@@ -24,7 +27,19 @@ All calculations run locally. Your data never leaves your machine.
 
 ## Screenshots
 
-_Coming soon_
+_All screenshots use the bundled `sample_portfolio.csv` (fictional data)._
+
+**Performance & risk** — money- vs time-weighted returns, volatility, Sharpe, Sortino, drawdown, beta, alpha
+
+![Performance and risk](docs/analysis.png)
+
+**Benchmark** — same cash flows replayed in the MSCI World, plus a lump-sum comparison
+
+![MSCI World comparison](docs/benchmark.png)
+
+**Geographic exposure** — real country exposure, with a Countries / Regions toggle
+
+![Geographic exposure](docs/geography.png)
 
 ## Quick start
 
@@ -40,8 +55,8 @@ In the Trade Republic app: **Profile → Activity → Export → CSV**
 Either clone it with Git…
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/tr-portfolio.git
-cd tr-portfolio
+git clone https://github.com/RomainDawir/tr-dashboard.git
+cd tr-dashboard
 ```
 
 …or download the ZIP from GitHub (green **Code** button → **Download ZIP**),
@@ -74,19 +89,25 @@ both the English `transactions_export.csv` and the French
 project folder and it loads on startup — the most recent transactions CSV is
 picked up.)
 
+**No export yet?** A `sample_portfolio.csv` with **fictional** data is included —
+drop it in the uploader to explore the whole dashboard right away.
+
 ## Project structure
 
 ```
-tr-portfolio/
+tr-dashboard/
     app.py                ← Streamlit dashboard (entry point)
     parser.py             ← Read and clean the CSV
     portfolio.py          ← Holdings, cash flow, cash balance, monthly history
     market.py             ← Resolve tickers, fetch prices, FX conversion
     metrics.py            ← MWR, TWR, performance, Sharpe, drawdown, correlation
+    geography.py          ← Country / region exposure (ETFs exploded into countries)
     theme.py              ← Plotly colour palette and dark template
     ticker_map.py         ← ISIN → Yahoo Finance ticker database
     audit.py              ← Independent cross-check of every displayed number
     requirements.txt      ← Python dependencies
+    sample_portfolio.csv  ← Fictional demo portfolio to try the app
+    docs/                 ← Screenshots used in this README
     README.md
 ```
 

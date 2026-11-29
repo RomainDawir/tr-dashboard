@@ -132,25 +132,36 @@ def compute_daily_value(df, positions, prices_eur):
 
 
 def compute_networth_history(df, port_value):
-    """Valeur du portefeuille vs capital net investi, jour par jour.
+    """Placements, capital net investi, cash et patrimoine total — jour par jour.
 
     Retourne un DataFrame aligné sur l'index de port_value :
-    - value    : valeur de marché du portefeuille
+    - value    : valeur de marché des placements
     - invested : capital net cumulé (achats − ventes) à cette date
-    L'écart entre les deux courbes = ta plus-value (réalisée + latente).
+    - cash     : solde de cash cumulé (tous les mouvements : amount + fee + tax)
+    - networth : value + cash = patrimoine total
+    L'écart value − invested = ta plus-value (réalisée + latente).
     """
     if port_value.empty:
         return pd.DataFrame()
 
-    flows = df[df["type"].isin(["BUY", "SELL"])].copy()
-    flows["day"] = pd.to_datetime(flows["datetime"]).dt.tz_localize(None).dt.normalize()
-    # BUY : amount négatif → sortie de cash (+ investi) ; SELL : amount positif (− investi)
-    flows["net"] = -flows["amount"]
-    daily = flows.groupby("day")["net"].sum().sort_index()
+    idx = port_value.index
 
-    invested = daily.cumsum().reindex(port_value.index, method="ffill").fillna(0.0)
+    def cumulate(days, values):
+        """Cumul par jour, ramené sur l'index de port_value (report en avant)."""
+        return (values.groupby(days).sum().sort_index()
+                .cumsum().reindex(idx, method="ffill").fillna(0.0))
 
-    return pd.DataFrame({"value": port_value, "invested": invested})
+    day = pd.to_datetime(df["datetime"]).dt.tz_localize(None).dt.normalize()
+
+    # Capital net investi = Σ (achats − ventes)
+    flows = df[df["type"].isin(["BUY", "SELL"])]
+    invested = cumulate(day.loc[flows.index], -flows["amount"])
+
+    # Cash = cumul de TOUS les mouvements de trésorerie (achats, dépôts, dépenses…)
+    cash = cumulate(day, df["amount"] + df["fee"] + df["tax"])
+
+    return pd.DataFrame({"value": port_value, "invested": invested,
+                         "cash": cash, "networth": port_value + cash})
 
 
 def compute_benchmark_value_history(df, benchmark_prices, index=None):
@@ -629,29 +640,6 @@ def compute_contribution(asset_values, prices_eur, ticker_to_name=None):
 
     return contribution
 
-
-def compute_rolling_metrics(returns, window=90, risk_free_rate=0.025):
-    """Sharpe et volatilité sur fenêtre glissante.
-
-    Retourne un DataFrame : index = date, colonnes = vol_rolling, sharpe_rolling.
-    """
-    if len(returns) < window + 10:
-        return None
-
-    vol = returns.rolling(window).std() * np.sqrt(252)
-    # Rendement annualisé composé (géométrique) sur la fenêtre glissante
-    ann_ret = returns.rolling(window).apply(
-        lambda x: (1 + x).prod() ** (252 / len(x)) - 1,
-        raw=True,
-    )
-    sharpe = (ann_ret - risk_free_rate) / vol
-
-    result = pd.DataFrame({
-        "vol_rolling": vol * 100,
-        "sharpe_rolling": sharpe,
-    }).dropna()
-
-    return result
 
 def compute_return_windows(returns):
     """Rendement TWR sur différentes fenêtres."""
